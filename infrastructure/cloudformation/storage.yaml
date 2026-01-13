@@ -1,0 +1,197 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  IAM Role Cleanup Platform - Storage Stack
+  DynamoDB table and S3 evidence bucket
+
+Parameters:
+  Environment:
+    Type: String
+    Description: Deployment environment
+
+  EvidenceBucketRetentionDays:
+    Type: Number
+    Default: 365
+    Description: Number of days to retain evidence in S3
+
+Resources:
+  # ==========================================================================
+  # DynamoDB Table - iam-cleanup-inventory
+  # ==========================================================================
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub 'iam-cleanup-inventory-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      
+      # Primary Key
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      
+      # Attribute Definitions
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+        - AttributeName: state
+          AttributeType: S
+        - AttributeName: quarantine_expires_at
+          AttributeType: N
+        - AttributeName: account_id
+          AttributeType: S
+        - AttributeName: risk_level
+          AttributeType: S
+        - AttributeName: cfn_stack_name
+          AttributeType: S
+      
+      # Global Secondary Indexes
+      GlobalSecondaryIndexes:
+        # GSI: state-index - Query by lifecycle state
+        - IndexName: state-index
+          KeySchema:
+            - AttributeName: state
+              KeyType: HASH
+            - AttributeName: quarantine_expires_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        
+        # GSI: account-index - Query by account
+        - IndexName: account-index
+          KeySchema:
+            - AttributeName: account_id
+              KeyType: HASH
+            - AttributeName: state
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        
+        # GSI: risk-index - Query by risk level
+        - IndexName: risk-index
+          KeySchema:
+            - AttributeName: risk_level
+              KeyType: HASH
+            - AttributeName: quarantine_expires_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        
+        # GSI: cfn-stack-index - Query by CFN stack
+        - IndexName: cfn-stack-index
+          KeySchema:
+            - AttributeName: cfn_stack_name
+              KeyType: HASH
+            - AttributeName: account_id
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      
+      # Point-in-time recovery
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      
+      # Server-side encryption
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+      
+      # TTL for automatic cleanup
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================================================
+  # S3 Evidence Bucket
+  # ==========================================================================
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'iam-cleanup-evidence-${AWS::AccountId}-${Environment}'
+      
+      # Block all public access
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      
+      # Enable versioning for immutable evidence
+      VersioningConfiguration:
+        Status: Enabled
+      
+      # Server-side encryption
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+            BucketKeyEnabled: true
+      
+      # Lifecycle rules
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveOldEvidence
+            Status: Enabled
+            Transitions:
+              - StorageClass: GLACIER
+                TransitionInDays: 90
+            ExpirationInDays: !Ref EvidenceBucketRetentionDays
+            NoncurrentVersionTransitions:
+              - StorageClass: GLACIER
+                TransitionInDays: 30
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref EvidenceBucketRetentionDays
+      
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Bucket Policy - Enforce TLS
+  EvidenceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref EvidenceBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceTLS
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt EvidenceBucket.Arn
+              - !Sub '${EvidenceBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+Outputs:
+  DynamoDBTableName:
+    Description: DynamoDB inventory table name
+    Value: !Ref InventoryTable
+
+  DynamoDBTableArn:
+    Description: DynamoDB inventory table ARN
+    Value: !GetAtt InventoryTable.Arn
+
+  EvidenceBucketName:
+    Description: S3 evidence bucket name
+    Value: !Ref EvidenceBucket
+
+  EvidenceBucketArn:
+    Description: S3 evidence bucket ARN
+    Value: !GetAtt EvidenceBucket.Arn

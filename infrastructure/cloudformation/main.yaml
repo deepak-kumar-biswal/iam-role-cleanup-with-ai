@@ -1,0 +1,201 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  IAM Role Cleanup Platform - Main Stack
+  This is the parent stack that deploys all nested stacks for the control plane.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment environment
+
+  EvidenceBucketRetentionDays:
+    Type: Number
+    Default: 365
+    Description: Number of days to retain evidence in S3
+
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Email address for SNS notifications (optional)
+
+  GitHubOrg:
+    Type: String
+    Description: GitHub organization name for OIDC trust
+
+  GitHubRepo:
+    Type: String
+    Description: GitHub repository name for OIDC trust
+
+  LambdaS3Bucket:
+    Type: String
+    Description: S3 bucket containing Lambda deployment packages
+
+  LambdaS3KeyPrefix:
+    Type: String
+    Default: 'iam-cleanup/lambdas'
+    Description: S3 key prefix for Lambda deployment packages
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Environment Configuration
+        Parameters:
+          - Environment
+      - Label:
+          default: GitHub OIDC Configuration
+        Parameters:
+          - GitHubOrg
+          - GitHubRepo
+      - Label:
+          default: Lambda Deployment
+        Parameters:
+          - LambdaS3Bucket
+          - LambdaS3KeyPrefix
+      - Label:
+          default: Notification Settings
+        Parameters:
+          - NotificationEmail
+          - EvidenceBucketRetentionDays
+
+Resources:
+  # ==========================================================================
+  # Storage Stack (DynamoDB + S3)
+  # ==========================================================================
+  StorageStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub 'https://${LambdaS3Bucket}.s3.amazonaws.com/${LambdaS3KeyPrefix}/templates/storage.yaml'
+      Parameters:
+        Environment: !Ref Environment
+        EvidenceBucketRetentionDays: !Ref EvidenceBucketRetentionDays
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================================================
+  # IAM Stack (Roles and Policies)
+  # ==========================================================================
+  IAMStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub 'https://${LambdaS3Bucket}.s3.amazonaws.com/${LambdaS3KeyPrefix}/templates/iam.yaml'
+      Parameters:
+        Environment: !Ref Environment
+        DynamoDBTableArn: !GetAtt StorageStack.Outputs.DynamoDBTableArn
+        EvidenceBucketArn: !GetAtt StorageStack.Outputs.EvidenceBucketArn
+        SNSTopicArn: !GetAtt NotificationsStack.Outputs.SNSTopicArn
+        GitHubOrg: !Ref GitHubOrg
+        GitHubRepo: !Ref GitHubRepo
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+    DependsOn:
+      - StorageStack
+      - NotificationsStack
+
+  # ==========================================================================
+  # Notifications Stack (SNS)
+  # ==========================================================================
+  NotificationsStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub 'https://${LambdaS3Bucket}.s3.amazonaws.com/${LambdaS3KeyPrefix}/templates/notifications.yaml'
+      Parameters:
+        Environment: !Ref Environment
+        NotificationEmail: !Ref NotificationEmail
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================================================
+  # Lambda Stack
+  # ==========================================================================
+  LambdaStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub 'https://${LambdaS3Bucket}.s3.amazonaws.com/${LambdaS3KeyPrefix}/templates/lambda.yaml'
+      Parameters:
+        Environment: !Ref Environment
+        LambdaExecutionRoleArn: !GetAtt IAMStack.Outputs.LambdaExecutionRoleArn
+        DynamoDBTableName: !GetAtt StorageStack.Outputs.DynamoDBTableName
+        EvidenceBucketName: !GetAtt StorageStack.Outputs.EvidenceBucketName
+        SNSTopicArn: !GetAtt NotificationsStack.Outputs.SNSTopicArn
+        LambdaS3Bucket: !Ref LambdaS3Bucket
+        LambdaS3KeyPrefix: !Ref LambdaS3KeyPrefix
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+    DependsOn:
+      - IAMStack
+      - StorageStack
+      - NotificationsStack
+
+  # ==========================================================================
+  # Step Functions Stack
+  # ==========================================================================
+  StepFunctionsStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub 'https://${LambdaS3Bucket}.s3.amazonaws.com/${LambdaS3KeyPrefix}/templates/stepfunctions.yaml'
+      Parameters:
+        Environment: !Ref Environment
+        StepFunctionsRoleArn: !GetAtt IAMStack.Outputs.StepFunctionsRoleArn
+        DiscoveryLambdaArn: !GetAtt LambdaStack.Outputs.DiscoveryLambdaArn
+        ClassifyLambdaArn: !GetAtt LambdaStack.Outputs.ClassifyLambdaArn
+        CfnAnalysisLambdaArn: !GetAtt LambdaStack.Outputs.CfnAnalysisLambdaArn
+        SnapshotLambdaArn: !GetAtt LambdaStack.Outputs.SnapshotLambdaArn
+        QuarantineLambdaArn: !GetAtt LambdaStack.Outputs.QuarantineLambdaArn
+        DeleteLambdaArn: !GetAtt LambdaStack.Outputs.DeleteLambdaArn
+        RestoreLambdaArn: !GetAtt LambdaStack.Outputs.RestoreLambdaArn
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+    DependsOn:
+      - LambdaStack
+
+Outputs:
+  DynamoDBTableName:
+    Description: DynamoDB inventory table name
+    Value: !GetAtt StorageStack.Outputs.DynamoDBTableName
+    Export:
+      Name: !Sub '${AWS::StackName}-DynamoDBTableName'
+
+  EvidenceBucketName:
+    Description: S3 evidence bucket name
+    Value: !GetAtt StorageStack.Outputs.EvidenceBucketName
+    Export:
+      Name: !Sub '${AWS::StackName}-EvidenceBucketName'
+
+  StepFunctionsArn:
+    Description: Step Functions state machine ARN
+    Value: !GetAtt StepFunctionsStack.Outputs.StateMachineArn
+    Export:
+      Name: !Sub '${AWS::StackName}-StateMachineArn'
+
+  GitHubActionsRoleArn:
+    Description: GitHub Actions OIDC role ARN
+    Value: !GetAtt IAMStack.Outputs.GitHubActionsRoleArn
+    Export:
+      Name: !Sub '${AWS::StackName}-GitHubActionsRoleArn'
+
+  SNSTopicArn:
+    Description: SNS notifications topic ARN
+    Value: !GetAtt NotificationsStack.Outputs.SNSTopicArn
+    Export:
+      Name: !Sub '${AWS::StackName}-SNSTopicArn'

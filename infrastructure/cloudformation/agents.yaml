@@ -1,0 +1,453 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  IAM Role Cleanup Platform - AI Agents
+  Read-only advisory agents for intelligent insights
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues:
+      - nprd
+      - prd
+    Default: nprd
+
+  DynamoDBTableName:
+    Type: String
+    Default: iam-cleanup-inventory
+    Description: Name of the DynamoDB inventory table
+
+  S3BucketName:
+    Type: String
+    Description: Name of the S3 evidence bucket
+
+  SharedLayerArn:
+    Type: String
+    Description: ARN of the shared Lambda layer
+
+  LambdaMemorySize:
+    Type: Number
+    Default: 256
+    Description: Memory size for Lambda functions
+
+  LambdaTimeout:
+    Type: Number
+    Default: 60
+    Description: Timeout for Lambda functions
+
+Resources:
+  # ====================
+  # IAM Role for Agents
+  # ====================
+  AgentsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'iam-cleanup-agents-role-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: AgentsReadOnlyPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # DynamoDB read-only access
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:DescribeTable
+                Resource:
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DynamoDBTableName}'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DynamoDBTableName}/index/*'
+              # S3 read-only access
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${S3BucketName}'
+                  - !Sub 'arn:aws:s3:::${S3BucketName}/*'
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Component
+          Value: agents
+
+  # ====================
+  # Agent Lambda Layer
+  # ====================
+  AgentsLayer:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub 'iam-cleanup-agents-layer-${Environment}'
+      Description: Shared code for AI agents
+      CompatibleRuntimes:
+        - python3.11
+      Content:
+        S3Bucket: !Ref S3BucketName
+        S3Key: deployments/agents-layer.zip
+
+  # ====================
+  # Ownership Agent
+  # ====================
+  OwnershipAgentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-ownership-agent-${Environment}'
+      Description: Identifies role owners from tags, CFN, naming patterns
+      Runtime: python3.11
+      Handler: handler.lambda_handler
+      Role: !GetAtt AgentsExecutionRole.Arn
+      MemorySize: !Ref LambdaMemorySize
+      Timeout: !Ref LambdaTimeout
+      Layers:
+        - !Ref SharedLayerArn
+        - !Ref AgentsLayer
+      Code:
+        S3Bucket: !Ref S3BucketName
+        S3Key: deployments/ownership-agent.zip
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          S3_BUCKET: !Ref S3BucketName
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Agent
+          Value: ownership
+
+  # ====================
+  # Risk Agent
+  # ====================
+  RiskAgentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-risk-agent-${Environment}'
+      Description: Assesses deletion risk using heuristics
+      Runtime: python3.11
+      Handler: handler.lambda_handler
+      Role: !GetAtt AgentsExecutionRole.Arn
+      MemorySize: !Ref LambdaMemorySize
+      Timeout: !Ref LambdaTimeout
+      Layers:
+        - !Ref SharedLayerArn
+        - !Ref AgentsLayer
+      Code:
+        S3Bucket: !Ref S3BucketName
+        S3Key: deployments/risk-agent.zip
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          S3_BUCKET: !Ref S3BucketName
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Agent
+          Value: risk
+
+  # ====================
+  # Query Agent
+  # ====================
+  QueryAgentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-query-agent-${Environment}'
+      Description: Natural language queries about roles
+      Runtime: python3.11
+      Handler: handler.lambda_handler
+      Role: !GetAtt AgentsExecutionRole.Arn
+      MemorySize: !Ref LambdaMemorySize
+      Timeout: !Ref LambdaTimeout
+      Layers:
+        - !Ref SharedLayerArn
+        - !Ref AgentsLayer
+      Code:
+        S3Bucket: !Ref S3BucketName
+        S3Key: deployments/query-agent.zip
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          S3_BUCKET: !Ref S3BucketName
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Agent
+          Value: query
+
+  # ====================
+  # Notification Agent
+  # ====================
+  NotificationAgentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-notification-agent-${Environment}'
+      Description: Smart contextual notifications
+      Runtime: python3.11
+      Handler: handler.lambda_handler
+      Role: !GetAtt AgentsExecutionRole.Arn
+      MemorySize: !Ref LambdaMemorySize
+      Timeout: !Ref LambdaTimeout
+      Layers:
+        - !Ref SharedLayerArn
+        - !Ref AgentsLayer
+      Code:
+        S3Bucket: !Ref S3BucketName
+        S3Key: deployments/notification-agent.zip
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          S3_BUCKET: !Ref S3BucketName
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Agent
+          Value: notification
+
+  # ====================
+  # Reporting Agent
+  # ====================
+  ReportingAgentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-reporting-agent-${Environment}'
+      Description: Generates reports and dashboards
+      Runtime: python3.11
+      Handler: handler.lambda_handler
+      Role: !GetAtt AgentsExecutionRole.Arn
+      MemorySize: 512  # More memory for report generation
+      Timeout: 120     # Longer timeout for complex reports
+      Layers:
+        - !Ref SharedLayerArn
+        - !Ref AgentsLayer
+      Code:
+        S3Bucket: !Ref S3BucketName
+        S3Key: deployments/reporting-agent.zip
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          S3_BUCKET: !Ref S3BucketName
+          ENVIRONMENT: !Ref Environment
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Agent
+          Value: reporting
+
+  # ====================
+  # API Gateway for Agents
+  # ====================
+  AgentsApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub 'iam-cleanup-agents-api-${Environment}'
+      Description: API for AI Agents
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  AgentsApiResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref AgentsApi
+      ParentId: !GetAtt AgentsApi.RootResourceId
+      PathPart: agents
+
+  # Ownership endpoint
+  OwnershipResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref AgentsApi
+      ParentId: !Ref AgentsApiResource
+      PathPart: ownership
+
+  OwnershipMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AgentsApi
+      ResourceId: !Ref OwnershipResource
+      HttpMethod: POST
+      AuthorizationType: AWS_IAM
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${OwnershipAgentFunction.Arn}/invocations'
+
+  OwnershipPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref OwnershipAgentFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${AgentsApi}/*'
+
+  # Risk endpoint
+  RiskResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref AgentsApi
+      ParentId: !Ref AgentsApiResource
+      PathPart: risk
+
+  RiskMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AgentsApi
+      ResourceId: !Ref RiskResource
+      HttpMethod: POST
+      AuthorizationType: AWS_IAM
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${RiskAgentFunction.Arn}/invocations'
+
+  RiskPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RiskAgentFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${AgentsApi}/*'
+
+  # Query endpoint
+  QueryResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref AgentsApi
+      ParentId: !Ref AgentsApiResource
+      PathPart: query
+
+  QueryMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AgentsApi
+      ResourceId: !Ref QueryResource
+      HttpMethod: POST
+      AuthorizationType: AWS_IAM
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${QueryAgentFunction.Arn}/invocations'
+
+  QueryPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref QueryAgentFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${AgentsApi}/*'
+
+  # Report endpoint
+  ReportResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref AgentsApi
+      ParentId: !Ref AgentsApiResource
+      PathPart: report
+
+  ReportMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AgentsApi
+      ResourceId: !Ref ReportResource
+      HttpMethod: POST
+      AuthorizationType: AWS_IAM
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ReportingAgentFunction.Arn}/invocations'
+
+  ReportPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ReportingAgentFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${AgentsApi}/*'
+
+  # API Deployment
+  AgentsApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - OwnershipMethod
+      - RiskMethod
+      - QueryMethod
+      - ReportMethod
+    Properties:
+      RestApiId: !Ref AgentsApi
+
+  AgentsApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref AgentsApi
+      DeploymentId: !Ref AgentsApiDeployment
+      StageName: !Ref Environment
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+Outputs:
+  OwnershipAgentArn:
+    Description: ARN of the Ownership Agent Lambda
+    Value: !GetAtt OwnershipAgentFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-OwnershipAgentArn'
+
+  RiskAgentArn:
+    Description: ARN of the Risk Agent Lambda
+    Value: !GetAtt RiskAgentFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-RiskAgentArn'
+
+  QueryAgentArn:
+    Description: ARN of the Query Agent Lambda
+    Value: !GetAtt QueryAgentFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-QueryAgentArn'
+
+  NotificationAgentArn:
+    Description: ARN of the Notification Agent Lambda
+    Value: !GetAtt NotificationAgentFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-NotificationAgentArn'
+
+  ReportingAgentArn:
+    Description: ARN of the Reporting Agent Lambda
+    Value: !GetAtt ReportingAgentFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-ReportingAgentArn'
+
+  AgentsApiEndpoint:
+    Description: API Gateway endpoint for agents
+    Value: !Sub 'https://${AgentsApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/agents'
+    Export:
+      Name: !Sub '${AWS::StackName}-AgentsApiEndpoint'

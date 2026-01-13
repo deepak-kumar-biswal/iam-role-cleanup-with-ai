@@ -1,0 +1,56 @@
+# Non-Production AWS Accounts
+# 
+# This file defines all non-production AWS accounts managed by the IAM cleanup platform.
+# Environment: nprd
+# Quarantine Duration: 7 days
+#
+# Rules:
+#   - Each account must appear in exactly ONE file (nprd or prd)
+#   - Account IDs must be 12-digit strings
+#   - Names are for human reference only
+#
+# Usage:
+#   - Add accounts that should have 7-day quarantine period
+#   - Include dev, staging, sandbox, test accounts
+
+accounts:
+  # Development Accounts
+  - id: "111111111111"
+    name: "dev-workloads"
+    description: "Development workloads"
+    owner: "platform-team"
+    
+  - id: "222222222222"
+    name: "dev-data"
+    description: "Development data services"
+    owner: "data-team"
+
+  # Staging Accounts
+  - id: "333333333333"
+    name: "staging-workloads"
+    description: "Staging environment"
+    owner: "platform-team"
+    
+  - id: "444444444444"
+    name: "staging-data"
+    description: "Staging data services"
+    owner: "data-team"
+
+  # Sandbox Accounts
+  - id: "555555555555"
+    name: "sandbox-experiments"
+    description: "Developer sandbox"
+    owner: "engineering"
+
+  # QA/Test Accounts
+  - id: "666666666666"
+    name: "qa-testing"
+    description: "QA and integration testing"
+    owner: "qa-team"
+
+# Metadata
+metadata:
+  environment: "nprd"
+  quarantine_days: 7
+  last_updated: "2026-01-12"
+  updated_by: "iam-cleanup-platform"

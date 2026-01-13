@@ -1,0 +1,2 @@
+# Notifier Lambda Requirements
+# Uses shared layer for common dependencies

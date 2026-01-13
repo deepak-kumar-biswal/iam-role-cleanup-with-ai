@@ -1,0 +1,135 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  IAM Role Cleanup Platform - Spoke Account Role
+  Deploy this template in each spoke account to enable cross-account access.
+  This can be deployed via StackSets from the management account.
+
+Parameters:
+  ControlPlaneAccountId:
+    Type: String
+    Description: AWS Account ID of the control plane account
+    AllowedPattern: '[0-9]{12}'
+    ConstraintDescription: Must be a valid 12-digit AWS Account ID
+
+  RoleName:
+    Type: String
+    Default: iam-manager-role
+    Description: Name of the cross-account execution role
+
+Resources:
+  # ==========================================================================
+  # Cross-Account Execution Role
+  # ==========================================================================
+  IAMManagerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: Cross-account role for IAM cleanup platform
+      MaxSessionDuration: 3600
+      
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${ControlPlaneAccountId}:root'
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                'sts:ExternalId': !Sub 'iam-cleanup-${AWS::AccountId}'
+      
+      Policies:
+        - PolicyName: IAMCleanupSpokePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # IAM Read Operations
+              - Sid: IAMReadOperations
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:ListRoleTags
+                  - iam:ListRoles
+                  - iam:GetInstanceProfile
+                  - iam:ListInstanceProfilesForRole
+                Resource: '*'
+              
+              # IAM Write Operations (for quarantine and delete)
+              - Sid: IAMWriteOperations
+                Effect: Allow
+                Action:
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:DeleteRole
+                  - iam:DeleteRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:RemoveRoleFromInstanceProfile
+                  - iam:DeleteInstanceProfile
+                Resource: '*'
+                # Optional: Add condition to exclude specific roles
+                # Condition:
+                #   StringNotEquals:
+                #     'iam:RoleName':
+                #       - OrganizationAccountAccessRole
+                #       - AWSServiceRoleFor*
+              
+              # IAM Create Operations (for restore)
+              - Sid: IAMCreateOperations
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:PutRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:CreateInstanceProfile
+                  - iam:AddRoleToInstanceProfile
+                Resource: '*'
+              
+              # CloudFormation Read Operations
+              - Sid: CloudFormationRead
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:ListStackResources
+                  - cloudformation:GetTemplate
+                Resource: '*'
+              
+              # CloudFormation Delete Operations (for full stack cleanup)
+              - Sid: CloudFormationDelete
+                Effect: Allow
+                Action:
+                  - cloudformation:DeleteStack
+                Resource: '*'
+                # Optional: Restrict to specific stack patterns
+                # Condition:
+                #   StringLike:
+                #     'cloudformation:StackName': '*-cleanup-candidate-*'
+      
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: ManagedBy
+          Value: control-plane
+
+Outputs:
+  RoleArn:
+    Description: ARN of the IAM manager role
+    Value: !GetAtt IAMManagerRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-RoleArn'
+
+  RoleName:
+    Description: Name of the IAM manager role
+    Value: !Ref IAMManagerRole
+    Export:
+      Name: !Sub '${AWS::StackName}-RoleName'
+
+  ExternalId:
+    Description: External ID for assuming the role
+    Value: !Sub 'iam-cleanup-${AWS::AccountId}'
+    Export:
+      Name: !Sub '${AWS::StackName}-ExternalId'

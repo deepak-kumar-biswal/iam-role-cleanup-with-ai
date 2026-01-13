@@ -1,0 +1,338 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  IAM Role Cleanup Platform - Lambda Stack
+  All Lambda functions for the cleanup workflow
+
+Parameters:
+  Environment:
+    Type: String
+    Description: Deployment environment
+
+  LambdaExecutionRoleArn:
+    Type: String
+    Description: Lambda execution role ARN
+
+  DynamoDBTableName:
+    Type: String
+    Description: DynamoDB inventory table name
+
+  EvidenceBucketName:
+    Type: String
+    Description: S3 evidence bucket name
+
+  SNSTopicArn:
+    Type: String
+    Description: SNS notifications topic ARN
+
+  LambdaS3Bucket:
+    Type: String
+    Description: S3 bucket containing Lambda deployment packages
+
+  LambdaS3KeyPrefix:
+    Type: String
+    Default: 'iam-cleanup/lambdas'
+    Description: S3 key prefix for Lambda deployment packages
+
+  LambdaRuntime:
+    Type: String
+    Default: python3.11
+    Description: Lambda runtime
+
+  LambdaTimeout:
+    Type: Number
+    Default: 300
+    Description: Lambda timeout in seconds
+
+  LambdaMemorySize:
+    Type: Number
+    Default: 512
+    Description: Lambda memory size in MB
+
+Resources:
+  # ==========================================================================
+  # Lambda Layer - Shared Code
+  # ==========================================================================
+  SharedLayer:
+    Type: AWS::Lambda::LayerVersion
+    Properties:
+      LayerName: !Sub 'iam-cleanup-shared-${Environment}'
+      Description: Shared utilities for IAM cleanup lambdas
+      CompatibleRuntimes:
+        - !Ref LambdaRuntime
+      Content:
+        S3Bucket: !Ref LambdaS3Bucket
+        S3Key: !Sub '${LambdaS3KeyPrefix}/layers/shared.zip'
+
+  # ==========================================================================
+  # Discovery Lambda
+  # ==========================================================================
+  DiscoveryFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-discovery-${Environment}'
+      Description: Discovers unused IAM roles from Access Analyzer
+      Runtime: !Ref LambdaRuntime
+      Handler: handler.lambda_handler
+      Role: !Ref LambdaExecutionRoleArn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Layers:
+        - !Ref SharedLayer
+      Code:
+        S3Bucket: !Ref LambdaS3Bucket
+        S3Key: !Sub '${LambdaS3KeyPrefix}/discovery.zip'
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          EVIDENCE_BUCKET: !Ref EvidenceBucketName
+          CROSS_ACCOUNT_ROLE: iam-manager-role
+          LOG_LEVEL: INFO
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================================================
+  # Classify Lambda
+  # ==========================================================================
+  ClassifyFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-classify-${Environment}'
+      Description: Classifies IAM roles into lanes (A/B/C/D)
+      Runtime: !Ref LambdaRuntime
+      Handler: handler.lambda_handler
+      Role: !Ref LambdaExecutionRoleArn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Layers:
+        - !Ref SharedLayer
+      Code:
+        S3Bucket: !Ref LambdaS3Bucket
+        S3Key: !Sub '${LambdaS3KeyPrefix}/classify.zip'
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          CROSS_ACCOUNT_ROLE: iam-manager-role
+          LOG_LEVEL: INFO
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================================================
+  # CFN Analysis Lambda
+  # ==========================================================================
+  CfnAnalysisFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-cfn-analysis-${Environment}'
+      Description: Analyzes CFN stacks for delete strategy
+      Runtime: !Ref LambdaRuntime
+      Handler: handler.lambda_handler
+      Role: !Ref LambdaExecutionRoleArn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Layers:
+        - !Ref SharedLayer
+      Code:
+        S3Bucket: !Ref LambdaS3Bucket
+        S3Key: !Sub '${LambdaS3KeyPrefix}/cfn_analysis.zip'
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          CROSS_ACCOUNT_ROLE: iam-manager-role
+          LOG_LEVEL: INFO
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================================================
+  # Snapshot Lambda
+  # ==========================================================================
+  SnapshotFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-snapshot-${Environment}'
+      Description: Captures full role configuration to S3
+      Runtime: !Ref LambdaRuntime
+      Handler: handler.lambda_handler
+      Role: !Ref LambdaExecutionRoleArn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Layers:
+        - !Ref SharedLayer
+      Code:
+        S3Bucket: !Ref LambdaS3Bucket
+        S3Key: !Sub '${LambdaS3KeyPrefix}/snapshot.zip'
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          EVIDENCE_BUCKET: !Ref EvidenceBucketName
+          CROSS_ACCOUNT_ROLE: iam-manager-role
+          LOG_LEVEL: INFO
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================================================
+  # Quarantine Lambda
+  # ==========================================================================
+  QuarantineFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-quarantine-${Environment}'
+      Description: Applies deny-all trust policy and tags role
+      Runtime: !Ref LambdaRuntime
+      Handler: handler.lambda_handler
+      Role: !Ref LambdaExecutionRoleArn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Layers:
+        - !Ref SharedLayer
+      Code:
+        S3Bucket: !Ref LambdaS3Bucket
+        S3Key: !Sub '${LambdaS3KeyPrefix}/quarantine.zip'
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          EVIDENCE_BUCKET: !Ref EvidenceBucketName
+          CROSS_ACCOUNT_ROLE: iam-manager-role
+          SNS_TOPIC_ARN: !Ref SNSTopicArn
+          NPRD_QUARANTINE_DAYS: '7'
+          PRD_QUARANTINE_DAYS: '30'
+          LOG_LEVEL: INFO
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================================================
+  # Delete Lambda
+  # ==========================================================================
+  DeleteFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-delete-${Environment}'
+      Description: Removes IAM role or CFN stack
+      Runtime: !Ref LambdaRuntime
+      Handler: handler.lambda_handler
+      Role: !Ref LambdaExecutionRoleArn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Layers:
+        - !Ref SharedLayer
+      Code:
+        S3Bucket: !Ref LambdaS3Bucket
+        S3Key: !Sub '${LambdaS3KeyPrefix}/delete.zip'
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          EVIDENCE_BUCKET: !Ref EvidenceBucketName
+          CROSS_ACCOUNT_ROLE: iam-manager-role
+          SNS_TOPIC_ARN: !Ref SNSTopicArn
+          LOG_LEVEL: INFO
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================================================
+  # Restore Lambda
+  # ==========================================================================
+  RestoreFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'iam-cleanup-restore-${Environment}'
+      Description: Recreates IAM role from S3 snapshot
+      Runtime: !Ref LambdaRuntime
+      Handler: handler.lambda_handler
+      Role: !Ref LambdaExecutionRoleArn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Layers:
+        - !Ref SharedLayer
+      Code:
+        S3Bucket: !Ref LambdaS3Bucket
+        S3Key: !Sub '${LambdaS3KeyPrefix}/restore.zip'
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref DynamoDBTableName
+          EVIDENCE_BUCKET: !Ref EvidenceBucketName
+          CROSS_ACCOUNT_ROLE: iam-manager-role
+          SNS_TOPIC_ARN: !Ref SNSTopicArn
+          LOG_LEVEL: INFO
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+Outputs:
+  SharedLayerArn:
+    Description: Shared Lambda layer ARN
+    Value: !Ref SharedLayer
+
+  DiscoveryLambdaArn:
+    Description: Discovery Lambda ARN
+    Value: !GetAtt DiscoveryFunction.Arn
+
+  DiscoveryLambdaName:
+    Description: Discovery Lambda name
+    Value: !Ref DiscoveryFunction
+
+  ClassifyLambdaArn:
+    Description: Classify Lambda ARN
+    Value: !GetAtt ClassifyFunction.Arn
+
+  ClassifyLambdaName:
+    Description: Classify Lambda name
+    Value: !Ref ClassifyFunction
+
+  CfnAnalysisLambdaArn:
+    Description: CFN Analysis Lambda ARN
+    Value: !GetAtt CfnAnalysisFunction.Arn
+
+  CfnAnalysisLambdaName:
+    Description: CFN Analysis Lambda name
+    Value: !Ref CfnAnalysisFunction
+
+  SnapshotLambdaArn:
+    Description: Snapshot Lambda ARN
+    Value: !GetAtt SnapshotFunction.Arn
+
+  SnapshotLambdaName:
+    Description: Snapshot Lambda name
+    Value: !Ref SnapshotFunction
+
+  QuarantineLambdaArn:
+    Description: Quarantine Lambda ARN
+    Value: !GetAtt QuarantineFunction.Arn
+
+  QuarantineLambdaName:
+    Description: Quarantine Lambda name
+    Value: !Ref QuarantineFunction
+
+  DeleteLambdaArn:
+    Description: Delete Lambda ARN
+    Value: !GetAtt DeleteFunction.Arn
+
+  DeleteLambdaName:
+    Description: Delete Lambda name
+    Value: !Ref DeleteFunction
+
+  RestoreLambdaArn:
+    Description: Restore Lambda ARN
+    Value: !GetAtt RestoreFunction.Arn
+
+  RestoreLambdaName:
+    Description: Restore Lambda name
+    Value: !Ref RestoreFunction

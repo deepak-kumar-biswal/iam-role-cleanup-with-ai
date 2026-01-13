@@ -1,0 +1,323 @@
+# IAM Role Cleanup Platform - GitHub Actions Workflow
+#
+# This workflow triggers the IAM cleanup Step Functions workflow
+# with configurable parameters for environment, lane, and action.
+#
+# Workflow inputs:
+#   - env: Target environment (nprd/prd)
+#   - lane: Role lane to process (A/B/C/D/all)
+#   - action: Workflow action (discover/quarantine/delete/restore)
+#   - account_scope: Which accounts to process (all/specific)
+#   - account_id: Specific account ID (when account_scope=specific)
+#   - max_roles: Maximum roles to process per run
+#   - dry_run: Execute without making changes
+#   - role_name: Specific role name (for restore action)
+
+name: IAM Role Cleanup
+
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options:
+          - nprd
+          - prd
+        default: 'nprd'
+      
+      lane:
+        description: 'Role lane to process'
+        required: true
+        type: choice
+        options:
+          - all
+          - A
+          - B
+          - C
+          - D
+        default: 'all'
+      
+      action:
+        description: 'Workflow action'
+        required: true
+        type: choice
+        options:
+          - discover
+          - quarantine
+          - delete
+          - restore
+        default: 'discover'
+      
+      account_scope:
+        description: 'Account scope'
+        required: true
+        type: choice
+        options:
+          - all
+          - specific
+        default: 'all'
+      
+      account_id:
+        description: 'Specific account ID (required if account_scope=specific)'
+        required: false
+        type: string
+      
+      max_roles:
+        description: 'Maximum roles to process per run'
+        required: false
+        type: number
+        default: 100
+      
+      dry_run:
+        description: 'Dry run mode (no changes)'
+        required: true
+        type: boolean
+        default: true
+      
+      role_name:
+        description: 'Specific role name (required for restore action)'
+        required: false
+        type: string
+
+  # Scheduled runs - discover daily, delete weekly
+  schedule:
+    # Daily discovery at 6 AM UTC (Monday-Friday)
+    - cron: '0 6 * * 1-5'
+    # Weekly deletion at 2 AM UTC on Sundays
+    - cron: '0 2 * * 0'
+
+# Required permissions for OIDC authentication
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  CONTROL_PLANE_ACCOUNT: '123456789012'  # Update with actual control plane account
+
+jobs:
+  validate-inputs:
+    name: Validate Inputs
+    runs-on: ubuntu-latest
+    outputs:
+      valid: ${{ steps.validate.outputs.valid }}
+      error: ${{ steps.validate.outputs.error }}
+    steps:
+      - name: Validate workflow inputs
+        id: validate
+        run: |
+          # Default to valid
+          echo "valid=true" >> $GITHUB_OUTPUT
+          
+          # Check restore action has role_name
+          if [[ "${{ github.event.inputs.action }}" == "restore" && -z "${{ github.event.inputs.role_name }}" ]]; then
+            echo "valid=false" >> $GITHUB_OUTPUT
+            echo "error=Restore action requires role_name input" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          # Check specific account scope has account_id
+          if [[ "${{ github.event.inputs.account_scope }}" == "specific" && -z "${{ github.event.inputs.account_id }}" ]]; then
+            echo "valid=false" >> $GITHUB_OUTPUT
+            echo "error=Specific account scope requires account_id input" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          
+          echo "All inputs validated successfully"
+
+  determine-action:
+    name: Determine Action
+    runs-on: ubuntu-latest
+    needs: validate-inputs
+    if: needs.validate-inputs.outputs.valid == 'true'
+    outputs:
+      action: ${{ steps.determine.outputs.action }}
+      env: ${{ steps.determine.outputs.env }}
+      dry_run: ${{ steps.determine.outputs.dry_run }}
+    steps:
+      - name: Determine action from trigger
+        id: determine
+        run: |
+          # Check if this is a scheduled run
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            # Daily discovery (Mon-Fri 6 AM)
+            if [[ "${{ github.event.schedule }}" == "0 6 * * 1-5" ]]; then
+              echo "action=discover" >> $GITHUB_OUTPUT
+              echo "env=nprd" >> $GITHUB_OUTPUT
+              echo "dry_run=false" >> $GITHUB_OUTPUT
+            # Weekly deletion (Sunday 2 AM)
+            elif [[ "${{ github.event.schedule }}" == "0 2 * * 0" ]]; then
+              echo "action=delete" >> $GITHUB_OUTPUT
+              echo "env=nprd" >> $GITHUB_OUTPUT
+              echo "dry_run=false" >> $GITHUB_OUTPUT
+            fi
+          else
+            # Use workflow dispatch inputs
+            echo "action=${{ github.event.inputs.action }}" >> $GITHUB_OUTPUT
+            echo "env=${{ github.event.inputs.env }}" >> $GITHUB_OUTPUT
+            echo "dry_run=${{ github.event.inputs.dry_run }}" >> $GITHUB_OUTPUT
+          fi
+
+  trigger-step-function:
+    name: Trigger Step Function
+    runs-on: ubuntu-latest
+    needs: [validate-inputs, determine-action]
+    if: needs.validate-inputs.outputs.valid == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.CONTROL_PLANE_ACCOUNT }}:role/iam-cleanup-github-actions-role
+          role-session-name: iam-cleanup-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Build Step Function input
+        id: build-input
+        run: |
+          # Build the Step Function input JSON
+          INPUT_JSON=$(cat <<EOF
+          {
+            "env": "${{ needs.determine-action.outputs.env }}",
+            "action": "${{ needs.determine-action.outputs.action }}",
+            "lane": "${{ github.event.inputs.lane || 'all' }}",
+            "account_scope": "${{ github.event.inputs.account_scope || 'all' }}",
+            "account_id": "${{ github.event.inputs.account_id || '' }}",
+            "max_roles": ${{ github.event.inputs.max_roles || 100 }},
+            "dry_run": ${{ needs.determine-action.outputs.dry_run }},
+            "role_name": "${{ github.event.inputs.role_name || '' }}",
+            "triggered_by": "${{ github.actor }}",
+            "run_id": "${{ github.run_id }}",
+            "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          }
+          EOF
+          )
+          
+          # Remove empty values and format
+          INPUT_JSON=$(echo "$INPUT_JSON" | jq 'del(.[] | select(. == ""))')
+          
+          echo "input_json=$INPUT_JSON" >> $GITHUB_OUTPUT
+          echo "Step Function Input:"
+          echo "$INPUT_JSON" | jq .
+      
+      - name: Get Step Function ARN
+        id: get-sfn-arn
+        run: |
+          SFN_ARN=$(aws stepfunctions list-state-machines \
+            --query "stateMachines[?name=='iam-cleanup-workflow'].stateMachineArn" \
+            --output text)
+          
+          if [[ -z "$SFN_ARN" ]]; then
+            echo "Error: Step Function 'iam-cleanup-workflow' not found"
+            exit 1
+          fi
+          
+          echo "sfn_arn=$SFN_ARN" >> $GITHUB_OUTPUT
+          echo "Step Function ARN: $SFN_ARN"
+      
+      - name: Start Step Function execution
+        id: start-execution
+        run: |
+          EXECUTION_NAME="github-${{ github.run_id }}-$(date +%s)"
+          
+          RESULT=$(aws stepfunctions start-execution \
+            --state-machine-arn "${{ steps.get-sfn-arn.outputs.sfn_arn }}" \
+            --name "$EXECUTION_NAME" \
+            --input '${{ steps.build-input.outputs.input_json }}')
+          
+          EXECUTION_ARN=$(echo "$RESULT" | jq -r '.executionArn')
+          
+          echo "execution_arn=$EXECUTION_ARN" >> $GITHUB_OUTPUT
+          echo "execution_name=$EXECUTION_NAME" >> $GITHUB_OUTPUT
+          
+          echo "Started Step Function execution:"
+          echo "  Execution ARN: $EXECUTION_ARN"
+          echo "  Execution Name: $EXECUTION_NAME"
+      
+      - name: Wait for execution (optional)
+        if: github.event.inputs.dry_run == 'true' || github.event.inputs.action == 'discover'
+        run: |
+          # For dry runs and discover actions, wait for completion
+          echo "Waiting for Step Function execution to complete..."
+          
+          MAX_WAIT=300  # 5 minutes
+          ELAPSED=0
+          INTERVAL=10
+          
+          while [[ $ELAPSED -lt $MAX_WAIT ]]; do
+            STATUS=$(aws stepfunctions describe-execution \
+              --execution-arn "${{ steps.start-execution.outputs.execution_arn }}" \
+              --query 'status' \
+              --output text)
+            
+            echo "Status: $STATUS (elapsed: ${ELAPSED}s)"
+            
+            if [[ "$STATUS" == "SUCCEEDED" ]]; then
+              echo "Execution completed successfully!"
+              
+              # Get output
+              OUTPUT=$(aws stepfunctions describe-execution \
+                --execution-arn "${{ steps.start-execution.outputs.execution_arn }}" \
+                --query 'output' \
+                --output text)
+              
+              echo "Execution output:"
+              echo "$OUTPUT" | jq .
+              exit 0
+            elif [[ "$STATUS" == "FAILED" || "$STATUS" == "TIMED_OUT" || "$STATUS" == "ABORTED" ]]; then
+              echo "Execution failed with status: $STATUS"
+              
+              # Get error info
+              aws stepfunctions describe-execution \
+                --execution-arn "${{ steps.start-execution.outputs.execution_arn }}"
+              
+              exit 1
+            fi
+            
+            sleep $INTERVAL
+            ELAPSED=$((ELAPSED + INTERVAL))
+          done
+          
+          echo "Warning: Execution still running after ${MAX_WAIT}s"
+          echo "Execution ARN: ${{ steps.start-execution.outputs.execution_arn }}"
+      
+      - name: Create summary
+        run: |
+          cat >> $GITHUB_STEP_SUMMARY <<EOF
+          ## IAM Role Cleanup Execution
+          
+          | Parameter | Value |
+          |-----------|-------|
+          | Environment | ${{ needs.determine-action.outputs.env }} |
+          | Action | ${{ needs.determine-action.outputs.action }} |
+          | Lane | ${{ github.event.inputs.lane || 'all' }} |
+          | Dry Run | ${{ needs.determine-action.outputs.dry_run }} |
+          | Execution Name | ${{ steps.start-execution.outputs.execution_name }} |
+          
+          ### Execution Details
+          
+          - **Execution ARN**: \`${{ steps.start-execution.outputs.execution_arn }}\`
+          - **Triggered By**: ${{ github.actor }}
+          - **Run ID**: ${{ github.run_id }}
+          
+          [View in AWS Console](https://console.aws.amazon.com/states/home?region=${{ env.AWS_REGION }}#/executions/details/${{ steps.start-execution.outputs.execution_arn }})
+          EOF
+
+  notify-failure:
+    name: Notify on Failure
+    runs-on: ubuntu-latest
+    needs: [validate-inputs, trigger-step-function]
+    if: failure()
+    steps:
+      - name: Send failure notification
+        run: |
+          echo "Workflow failed - notification would be sent here"
+          # Add Slack/Teams/Email notification integration
+          
+          if [[ "${{ needs.validate-inputs.outputs.valid }}" == "false" ]]; then
+            echo "Validation Error: ${{ needs.validate-inputs.outputs.error }}"
+          fi

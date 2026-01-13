@@ -1,0 +1,2 @@
+# CFN Analysis Lambda Requirements
+# Uses shared layer for common dependencies

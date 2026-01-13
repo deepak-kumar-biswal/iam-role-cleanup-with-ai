@@ -1,0 +1,5 @@
+# Shared Lambda Layer Requirements
+# Common dependencies used across all Lambda functions
+
+boto3>=1.34.0
+pyyaml>=6.0

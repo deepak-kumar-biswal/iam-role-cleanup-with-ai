@@ -1,0 +1,55 @@
+# Production AWS Accounts
+# 
+# This file defines all production AWS accounts managed by the IAM cleanup platform.
+# Environment: prd
+# Quarantine Duration: 30 days
+#
+# Rules:
+#   - Each account must appear in exactly ONE file (nprd or prd)
+#   - Account IDs must be 12-digit strings
+#   - Names are for human reference only
+#
+# Usage:
+#   - Add accounts that should have 30-day quarantine period
+#   - Include production, critical infrastructure accounts
+
+accounts:
+  # Production Workload Accounts
+  - id: "777777777777"
+    name: "prod-workloads"
+    description: "Production application workloads"
+    owner: "platform-team"
+    criticality: "high"
+    
+  - id: "888888888888"
+    name: "prod-data"
+    description: "Production data services"
+    owner: "data-team"
+    criticality: "high"
+
+  # Production Infrastructure
+  - id: "999999999999"
+    name: "prod-infrastructure"
+    description: "Production shared infrastructure"
+    owner: "infrastructure-team"
+    criticality: "critical"
+    
+  - id: "101010101010"
+    name: "prod-security"
+    description: "Production security services"
+    owner: "security-team"
+    criticality: "critical"
+
+  # Production Analytics
+  - id: "121212121212"
+    name: "prod-analytics"
+    description: "Production analytics and reporting"
+    owner: "analytics-team"
+    criticality: "medium"
+
+# Metadata
+metadata:
+  environment: "prd"
+  quarantine_days: 30
+  last_updated: "2026-01-12"
+  updated_by: "iam-cleanup-platform"

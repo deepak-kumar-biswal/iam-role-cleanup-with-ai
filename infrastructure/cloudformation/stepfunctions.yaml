@@ -1,0 +1,414 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  IAM Role Cleanup Platform - Step Functions Stack
+  State machine for orchestrating the cleanup workflow
+
+Parameters:
+  Environment:
+    Type: String
+    Description: Deployment environment
+
+  StepFunctionsRoleArn:
+    Type: String
+    Description: Step Functions execution role ARN
+
+  DiscoveryLambdaArn:
+    Type: String
+    Description: Discovery Lambda ARN
+
+  ClassifyLambdaArn:
+    Type: String
+    Description: Classify Lambda ARN
+
+  CfnAnalysisLambdaArn:
+    Type: String
+    Description: CFN Analysis Lambda ARN
+
+  SnapshotLambdaArn:
+    Type: String
+    Description: Snapshot Lambda ARN
+
+  QuarantineLambdaArn:
+    Type: String
+    Description: Quarantine Lambda ARN
+
+  DeleteLambdaArn:
+    Type: String
+    Description: Delete Lambda ARN
+
+  RestoreLambdaArn:
+    Type: String
+    Description: Restore Lambda ARN
+
+Resources:
+  # ==========================================================================
+  # CloudWatch Log Group for Step Functions
+  # ==========================================================================
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/states/iam-cleanup-workflow-${Environment}'
+      RetentionInDays: 30
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ==========================================================================
+  # Step Functions State Machine
+  # ==========================================================================
+  CleanupStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub 'iam-cleanup-workflow-${Environment}'
+      RoleArn: !Ref StepFunctionsRoleArn
+      StateMachineType: STANDARD
+      
+      LoggingConfiguration:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+      
+      TracingConfiguration:
+        Enabled: true
+      
+      DefinitionString: !Sub |
+        {
+          "Comment": "IAM Role Cleanup Workflow - Orchestrates discovery, quarantine, and deletion of unused IAM roles",
+          "StartAt": "ValidateInput",
+          "States": {
+            "ValidateInput": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.action",
+                  "StringEquals": "discover",
+                  "Next": "DiscoverRoles"
+                },
+                {
+                  "Variable": "$.action",
+                  "StringEquals": "quarantine",
+                  "Next": "GetRolesForQuarantine"
+                },
+                {
+                  "Variable": "$.action",
+                  "StringEquals": "delete",
+                  "Next": "GetRolesForDeletion"
+                },
+                {
+                  "Variable": "$.action",
+                  "StringEquals": "restore",
+                  "Next": "RestoreRole"
+                }
+              ],
+              "Default": "InvalidAction"
+            },
+            
+            "InvalidAction": {
+              "Type": "Fail",
+              "Error": "InvalidAction",
+              "Cause": "Action must be one of: discover, quarantine, delete, restore"
+            },
+            
+            "DiscoverRoles": {
+              "Type": "Task",
+              "Resource": "${DiscoveryLambdaArn}",
+              "Parameters": {
+                "env.$": "$.env",
+                "account_scope.$": "$.account_scope",
+                "dry_run.$": "$.dry_run",
+                "max_roles.$": "$.max_roles"
+              },
+              "ResultPath": "$.discovery_result",
+              "Next": "ClassifyDiscoveredRoles",
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "HandleError"
+                }
+              ]
+            },
+            
+            "ClassifyDiscoveredRoles": {
+              "Type": "Map",
+              "ItemsPath": "$.discovery_result.roles",
+              "MaxConcurrency": 10,
+              "Parameters": {
+                "role.$": "$$.Map.Item.Value",
+                "env.$": "$.env"
+              },
+              "Iterator": {
+                "StartAt": "ClassifyRole",
+                "States": {
+                  "ClassifyRole": {
+                    "Type": "Task",
+                    "Resource": "${ClassifyLambdaArn}",
+                    "End": true
+                  }
+                }
+              },
+              "ResultPath": "$.classification_results",
+              "Next": "AnalyzeCfnStacks",
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "HandleError"
+                }
+              ]
+            },
+            
+            "AnalyzeCfnStacks": {
+              "Type": "Task",
+              "Resource": "${CfnAnalysisLambdaArn}",
+              "Parameters": {
+                "roles.$": "$.classification_results",
+                "env.$": "$.env"
+              },
+              "ResultPath": "$.cfn_analysis_result",
+              "Next": "DiscoveryComplete",
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "HandleError"
+                }
+              ]
+            },
+            
+            "DiscoveryComplete": {
+              "Type": "Succeed"
+            },
+            
+            "GetRolesForQuarantine": {
+              "Type": "Task",
+              "Resource": "${DiscoveryLambdaArn}",
+              "Parameters": {
+                "action": "get_for_quarantine",
+                "env.$": "$.env",
+                "lane.$": "$.lane",
+                "account_scope.$": "$.account_scope",
+                "max_roles.$": "$.max_roles"
+              },
+              "ResultPath": "$.roles_to_quarantine",
+              "Next": "CheckDryRunQuarantine",
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "HandleError"
+                }
+              ]
+            },
+            
+            "CheckDryRunQuarantine": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.dry_run",
+                  "BooleanEquals": true,
+                  "Next": "DryRunComplete"
+                }
+              ],
+              "Default": "QuarantineRoles"
+            },
+            
+            "QuarantineRoles": {
+              "Type": "Map",
+              "ItemsPath": "$.roles_to_quarantine.roles",
+              "MaxConcurrency": 5,
+              "Parameters": {
+                "role.$": "$$.Map.Item.Value",
+                "env.$": "$.env"
+              },
+              "Iterator": {
+                "StartAt": "SnapshotRole",
+                "States": {
+                  "SnapshotRole": {
+                    "Type": "Task",
+                    "Resource": "${SnapshotLambdaArn}",
+                    "ResultPath": "$.snapshot_result",
+                    "Next": "ApplyQuarantine"
+                  },
+                  "ApplyQuarantine": {
+                    "Type": "Task",
+                    "Resource": "${QuarantineLambdaArn}",
+                    "End": true
+                  }
+                }
+              },
+              "ResultPath": "$.quarantine_results",
+              "Next": "QuarantineComplete",
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "HandleError"
+                }
+              ]
+            },
+            
+            "QuarantineComplete": {
+              "Type": "Succeed"
+            },
+            
+            "GetRolesForDeletion": {
+              "Type": "Task",
+              "Resource": "${DiscoveryLambdaArn}",
+              "Parameters": {
+                "action": "get_for_deletion",
+                "env.$": "$.env",
+                "lane.$": "$.lane",
+                "account_scope.$": "$.account_scope",
+                "max_roles.$": "$.max_roles"
+              },
+              "ResultPath": "$.roles_to_delete",
+              "Next": "CheckDryRunDelete",
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "HandleError"
+                }
+              ]
+            },
+            
+            "CheckDryRunDelete": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.dry_run",
+                  "BooleanEquals": true,
+                  "Next": "DryRunComplete"
+                }
+              ],
+              "Default": "DeleteRoles"
+            },
+            
+            "DeleteRoles": {
+              "Type": "Map",
+              "ItemsPath": "$.roles_to_delete.roles",
+              "MaxConcurrency": 5,
+              "Parameters": {
+                "role.$": "$$.Map.Item.Value",
+                "env.$": "$.env"
+              },
+              "Iterator": {
+                "StartAt": "CheckDeleteStrategy",
+                "States": {
+                  "CheckDeleteStrategy": {
+                    "Type": "Choice",
+                    "Choices": [
+                      {
+                        "Variable": "$.role.cfn_delete_strategy",
+                        "StringEquals": "DELETE_STACK",
+                        "Next": "DeleteCfnStack"
+                      },
+                      {
+                        "Variable": "$.role.lane",
+                        "StringEquals": "D",
+                        "Next": "SkipTerraformRole"
+                      }
+                    ],
+                    "Default": "DeleteIamRole"
+                  },
+                  "DeleteIamRole": {
+                    "Type": "Task",
+                    "Resource": "${DeleteLambdaArn}",
+                    "Parameters": {
+                      "role.$": "$.role",
+                      "delete_type": "iam_role"
+                    },
+                    "End": true
+                  },
+                  "DeleteCfnStack": {
+                    "Type": "Task",
+                    "Resource": "${DeleteLambdaArn}",
+                    "Parameters": {
+                      "role.$": "$.role",
+                      "delete_type": "cfn_stack"
+                    },
+                    "End": true
+                  },
+                  "SkipTerraformRole": {
+                    "Type": "Pass",
+                    "Result": {
+                      "status": "skipped",
+                      "reason": "Terraform role - out of scope"
+                    },
+                    "End": true
+                  }
+                }
+              },
+              "ResultPath": "$.delete_results",
+              "Next": "DeleteComplete",
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "HandleError"
+                }
+              ]
+            },
+            
+            "DeleteComplete": {
+              "Type": "Succeed"
+            },
+            
+            "RestoreRole": {
+              "Type": "Task",
+              "Resource": "${RestoreLambdaArn}",
+              "Parameters": {
+                "account_id.$": "$.account_id",
+                "role_name.$": "$.role_name",
+                "env.$": "$.env"
+              },
+              "ResultPath": "$.restore_result",
+              "Next": "RestoreComplete",
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.error",
+                  "Next": "HandleError"
+                }
+              ]
+            },
+            
+            "RestoreComplete": {
+              "Type": "Succeed"
+            },
+            
+            "DryRunComplete": {
+              "Type": "Succeed"
+            },
+            
+            "HandleError": {
+              "Type": "Fail",
+              "Error": "WorkflowError",
+              "Cause.$": "$.error.Cause"
+            }
+          }
+        }
+      
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+Outputs:
+  StateMachineArn:
+    Description: Step Functions state machine ARN
+    Value: !Ref CleanupStateMachine
+
+  StateMachineName:
+    Description: Step Functions state machine name
+    Value: !GetAtt CleanupStateMachine.Name
+
+  LogGroupArn:
+    Description: CloudWatch Log Group ARN
+    Value: !GetAtt StateMachineLogGroup.Arn

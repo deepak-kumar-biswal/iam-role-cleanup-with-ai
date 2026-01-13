@@ -1,0 +1,69 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  IAM Role Cleanup Platform - Notifications Stack
+  SNS topic for notifications
+
+Parameters:
+  Environment:
+    Type: String
+    Description: Deployment environment
+
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Email address for SNS notifications (optional)
+
+Conditions:
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+
+Resources:
+  # ==========================================================================
+  # SNS Topic
+  # ==========================================================================
+  NotificationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'iam-cleanup-notifications-${Environment}'
+      DisplayName: IAM Cleanup Notifications
+      Tags:
+        - Key: Project
+          Value: iam-cleanup
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Email Subscription (optional)
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      TopicArn: !Ref NotificationsTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # SNS Topic Policy
+  NotificationsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref NotificationsTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowLambdaPublish
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref NotificationsTopic
+            Condition:
+              ArnLike:
+                'aws:SourceArn': !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:iam-cleanup-*'
+
+Outputs:
+  SNSTopicArn:
+    Description: SNS notifications topic ARN
+    Value: !Ref NotificationsTopic
+
+  SNSTopicName:
+    Description: SNS notifications topic name
+    Value: !GetAtt NotificationsTopic.TopicName
